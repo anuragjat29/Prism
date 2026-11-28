@@ -1,33 +1,25 @@
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
-from agent import llm
+from agent import get_llm
 
 router_prompt = ChatPromptTemplate.from_messages([
-    (
-        "system",
-        """
-You are an intent classifier.
+    ('system', """You are a strict intent classifier. Classify the user request into exactly one category: CHAT or RESEARCH.
 
-Classify the user request into exactly one category:
+Choose RESEARCH ONLY if the user asks for:
+- Recent information or latest news (e.g., "latest AI models", "stock market today")
+- Deep research requiring web searches
+- Comparisons of current products
+- Data scraping or reports
 
-CHAT
-RESEARCH
+Choose CHAT for everything else, including:
+- Coding tasks, writing code, debugging (e.g., "python code for reversing an array", "fix this error")
+- General knowledge questions (e.g., "how far is the moon", "explain quantum physics")
+- Greetings and conversational talk (e.g., "hi", "how are you")
+- Translation, summarization, or writing text (e.g., "write an essay", "translate this")
 
-Choose RESEARCH if the user asks for:
-- recent information
-- latest news
-- deep research
-- reports
-- multiple sources
-- comparisons
-- analysis
-
-Otherwise choose CHAT.
-
-Return only one word.
-"""
-    ),
-    ("human", "{query}")
+Return EXACTLY ONE WORD: either CHAT or RESEARCH. No other text."""),
+    ('human', '{query}')
 ])
 
-router_chain = router_prompt | llm | StrOutputParser()
+def get_router_chain(model_name='mistral'):
+    return router_prompt | get_llm(model_name) | StrOutputParser()

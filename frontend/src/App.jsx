@@ -1,10 +1,11 @@
 import { useState, useRef, useEffect } from 'react';
 import { Warp } from '@paper-design/shaders-react';
+import ContactModal from './components/ContactModal';
 import {
   Brain, Send, Search, Globe, BarChart3, Layers,
   FileText, Star, ChevronRight, Cpu, MessageSquare,
   Loader2, CheckCircle2, Eye, EyeOff, User, Lock, Mail,
-  ArrowRight, LogOut, Download, Plus, Trash2, PanelRightClose, PanelRight
+  ArrowRight, LogOut, Download, Plus, Trash2, PanelRightClose, PanelRight, Square
 } from 'lucide-react';
 
 /* ─── Pipeline node definitions ─────────────────────── */
@@ -440,7 +441,7 @@ function Message({ msg }) {
 }
 
 /* ─── Auth Screen ─────────────────────────────────────── */
-function AuthScreen({ onAuth }) {
+function AuthScreen({ onAuth, onOpenContact }) {
   const [mode, setMode]         = useState('login'); // 'login' | 'signup'
   const [name, setName]         = useState('');
   const [email, setEmail]       = useState('');
@@ -449,33 +450,51 @@ function AuthScreen({ onAuth }) {
   const [error, setError]       = useState('');
   const [loading, setLoading]   = useState(false);
 
-  // Simple local auth (no backend needed for demo)
-  const USERS_KEY = 'agi_users';
-  const getUsers  = () => JSON.parse(localStorage.getItem(USERS_KEY) || '{}');
-
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
     setLoading(true);
-    await new Promise(r => setTimeout(r, 800)); // Simulate network
 
-    const users = getUsers();
-
-    if (mode === 'signup') {
-      if (!name.trim()) { setError('Please enter your name.'); setLoading(false); return; }
-      if (!email.includes('@')) { setError('Please enter a valid email.'); setLoading(false); return; }
-      if (password.length < 6) { setError('Password must be at least 6 characters.'); setLoading(false); return; }
-      if (users[email]) { setError('An account with this email already exists.'); setLoading(false); return; }
-      users[email] = { name, password };
-      localStorage.setItem(USERS_KEY, JSON.stringify(users));
-      localStorage.setItem('agi_user', JSON.stringify({ name, email }));
-      onAuth({ name, email });
-    } else {
-      if (!users[email] || users[email].password !== password) {
-        setError('Invalid email or password.'); setLoading(false); return;
+    try {
+      if (mode === 'signup') {
+        if (!name.trim()) { setError('Please enter your name.'); setLoading(false); return; }
+        if (!email.includes('@')) { setError('Please enter a valid email.'); setLoading(false); return; }
+        if (password.length < 6) { setError('Password must be at least 6 characters.'); setLoading(false); return; }
+        
+        const res = await fetch('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password })
+        });
+        const data = await res.json();
+        
+        if (res.ok) {
+          localStorage.setItem('agi_token', data.token);
+          localStorage.setItem('agi_user', JSON.stringify({ name, email }));
+          onAuth({ name, email, token: data.token });
+        } else {
+          setError(data.error || 'Failed to register.');
+        }
+      } else {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password })
+        });
+        const data = await res.json();
+        
+        if (res.ok) {
+          localStorage.setItem('agi_token', data.token);
+          // Split email for a placeholder name
+          const pseudoName = email.split('@')[0];
+          localStorage.setItem('agi_user', JSON.stringify({ name: pseudoName, email }));
+          onAuth({ name: pseudoName, email, token: data.token });
+        } else {
+          setError(data.error || 'Invalid email or password.');
+        }
       }
-      localStorage.setItem('agi_user', JSON.stringify({ name: users[email].name, email }));
-      onAuth({ name: users[email].name, email });
+    } catch (err) {
+      setError('Could not connect to server.');
     }
     setLoading(false);
   };
@@ -547,7 +566,14 @@ function AuthScreen({ onAuth }) {
         </div>
 
         <p style={{textAlign:'center',color:'#7B8285',fontSize:'11px',marginTop:14}}>
-          By continuing you agree to our Terms of Service
+          By continuing you agree to our Terms of Service ·{' '}
+          <button
+            type="button"
+            onClick={onOpenContact}
+            style={{background:'none',border:'none',padding:0,color:'#C2C9CC',fontSize:'11px',cursor:'pointer',textDecoration:'underline'}}
+          >
+            Contact Us
+          </button>
         </p>
       </div>
 
@@ -561,7 +587,7 @@ function AuthScreen({ onAuth }) {
 }
 
 /* ─── Main Research App ───────────────────────────────── */
-function ResearchApp({ user, onLogout }) {
+function ResearchApp({ user, onLogout, onOpenContact }) {
   const [query, setQuery]         = useState('');
   const [threads, setThreads]     = useState(() => {
     try {
@@ -581,31 +607,75 @@ function ResearchApp({ user, onLogout }) {
   });
 
   const [nodeStates, setNodeStates] = useState({});
-  const [isRunning, setIsRunning] = useState(false);
+  const [runningThreads, setRunningThreads] = useState({});
   const [leftPanelWidth, setLeftPanelWidth] = useState(260);
   const [rightPanelWidth, setRightPanelWidth] = useState(280);
   const [isRightPanelOpen, setIsRightPanelOpen] = useState(true);
+  const [selectedModel, setSelectedModel] = useState('mistral');
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [isDeepResearch, setIsDeepResearch] = useState(false);
 
   const chatEndRef  = useRef(null);
   const timerRefs   = useRef([]);
   const textareaRef = useRef(null);
+  const abortControllersRef = useRef({});
   const isResizingRef = useRef(false);
   const isResizingLeftRef = useRef(false);
 
   const activeThread = threads.find(t => t.id === activeThreadId) || null;
   const messages = activeThread ? activeThread.messages : [];
   const hasStarted = messages.length > 0;
+  const isRunning = runningThreads[activeThreadId] || false;
 
-  useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages]);
+  useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages.length]);
 
   const clearTimers = () => { timerRefs.current.forEach(clearTimeout); timerRefs.current = []; };
+
+  const [isInitialLoadDone, setIsInitialLoadDone] = useState(false);
+
+  // Initial fetch of threads from MongoDB
+  useEffect(() => {
+    if (!user || !user.token) return;
+    fetch('/api/sync', {
+      headers: { 'Authorization': `Bearer ${user.token}` }
+    })
+      .then(res => {
+        if (res.status === 401) {
+          onLogout();
+          throw new Error('Session expired');
+        }
+        return res.json();
+      })
+      .then(data => {
+        if (data.threads && data.threads.length > 0) {
+          setThreads(data.threads);
+        }
+      })
+      .catch(err => console.error('Error fetching threads:', err))
+      .finally(() => setIsInitialLoadDone(true));
+  }, [user, onLogout]);
 
   // Save threads when updated
   useEffect(() => {
     if (user && user.email) {
       localStorage.setItem(`agi_threads_${user.email}`, JSON.stringify(threads));
+      
+      // Sync to MongoDB in background
+      if (isInitialLoadDone && user.token) {
+        setIsSyncing(true);
+        fetch('/api/sync', {
+          method: 'POST',
+          headers: { 
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${user.token}`
+          },
+          body: JSON.stringify({ threads })
+        })
+        .finally(() => setIsSyncing(false))
+        .catch(err => console.error('Error syncing threads:', err));
+      }
     }
-  }, [threads, user]);
+  }, [threads, user, isInitialLoadDone]);
 
   // Save active thread ID
   useEffect(() => {
@@ -699,13 +769,13 @@ function ResearchApp({ user, onLogout }) {
   };
 
   const runPipeline = async (q) => {
-    if (!q.trim() || isRunning) return;
-    clearTimers();
-    setIsRunning(true);
-    setNodeStates({});
-
     let currentThreadId = activeThreadId;
+    if (!q.trim() || runningThreads[currentThreadId]) return;
     if (!currentThreadId) return;
+
+    clearTimers();
+    setRunningThreads(p => ({...p, [currentThreadId]: true}));
+    setNodeStates({});
 
     // Add query and update title if it's default
     setThreads(prev => prev.map(t => {
@@ -714,37 +784,72 @@ function ResearchApp({ user, onLogout }) {
         return {
           ...t,
           title: newTitle,
-          messages: [...t.messages, { id: Date.now(), type: 'user', text: q }]
+          messages: [...t.messages, { id: crypto.randomUUID(), type: 'user', text: q }]
         };
       }
       return t;
     }));
 
-    // Animate nodes sequentially
-    let elapsed = 0;
-    NODES.forEach((node) => {
-      const startDelay = elapsed;
-      const endDelay   = elapsed + node.duration;
-      timerRefs.current.push(setTimeout(() => setNodeStates(p => ({...p,[node.id]:'active'})), startDelay));
-      timerRefs.current.push(setTimeout(() => setNodeStates(p => ({...p,[node.id]:'done'})), endDelay - 300));
-      elapsed = endDelay;
-    });
+    // Use explicit user toggle for intent
+    let finalIntent = isDeepResearch ? 'RESEARCH' : 'CHAT';
+
+    if (finalIntent === 'RESEARCH') {
+      // Animate nodes sequentially
+      let elapsed = 0;
+      NODES.forEach((node) => {
+        const startDelay = elapsed;
+        const endDelay   = elapsed + node.duration;
+        timerRefs.current.push(setTimeout(() => setNodeStates(p => ({...p,[node.id]:'active'})), startDelay));
+        timerRefs.current.push(setTimeout(() => setNodeStates(p => ({...p,[node.id]:'done'})), endDelay - 300));
+        elapsed = endDelay;
+      });
+    }
 
     try {
+      abortControllersRef.current[currentThreadId] = new AbortController();
       const res  = await fetch('/api/research', {
-        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ query: q }),
+        method:'POST', 
+        headers:{'Content-Type':'application/json'}, 
+        body:JSON.stringify({ query: q, model: selectedModel, intent: finalIntent }),
+        signal: abortControllersRef.current[currentThreadId].signal
       });
-      const data = await res.json();
+      
+      let data;
+      try {
+        data = await res.json();
+      } catch (e) {
+        data = { error: 'Received an invalid response from the server.' };
+      }
+      
       clearTimers();
-      setNodeStates(Object.fromEntries(NODES.map(n => [n.id,'done'])));
+      
+      if (!res.ok || data.error) {
+        setNodeStates({});
+        setThreads(prev => prev.map(t => {
+          if (t.id === currentThreadId) {
+            return {
+              ...t,
+              messages: [...t.messages, { id: crypto.randomUUID(), type:'error', text: data.error || 'The research backend encountered an error.' }]
+            };
+          }
+          return t;
+        }));
+        return;
+      }
+      
       const isResearch = data.intent === 'RESEARCH';
+      if (isResearch) {
+        setNodeStates(Object.fromEntries(NODES.map(n => [n.id,'done'])));
+      } else {
+        setNodeStates({});
+      }
 
       setThreads(prev => prev.map(t => {
         if (t.id === currentThreadId) {
           return {
             ...t,
             messages: [...t.messages, {
-              id: Date.now(),
+              id: crypto.randomUUID(),
               type: isResearch ? 'report' : 'chat',
               text: data.result || 'No response generated.',
             }]
@@ -752,21 +857,27 @@ function ResearchApp({ user, onLogout }) {
         }
         return t;
       }));
-      if (!isResearch) setNodeStates({});
-    } catch {
+    } catch (error) {
       clearTimers();
       setNodeStates({});
-      setThreads(prev => prev.map(t => {
-        if (t.id === currentThreadId) {
-          return {
-            ...t,
-            messages: [...t.messages, { id:Date.now(), type:'error', text:'Could not reach the research backend. Please ensure the Flask server is running.' }]
-          };
-        }
-        return t;
-      }));
+      
+      if (error.name === 'AbortError') {
+        // Silently abort without pushing a message bubble
+        return;
+      } else {
+        setThreads(prev => prev.map(t => {
+          if (t.id === currentThreadId) {
+            return {
+              ...t,
+              messages: [...t.messages, { id: crypto.randomUUID(), type:'error', text: 'Network error or server unreachable.' }]
+            };
+          }
+          return t;
+        }));
+      }
     } finally {
-      setIsRunning(false);
+      setRunningThreads(p => ({...p, [currentThreadId]: false}));
+      delete abortControllersRef.current[currentThreadId];
     }
   };
 
@@ -807,6 +918,36 @@ function ResearchApp({ user, onLogout }) {
             <span style={{fontSize:'11px',color:'#7B8285'}}>{isRunning?'Processing':'Ready'}</span>
           </div>
           <div style={{height:14,width:1,background:'rgba(255,255,255,0.06)'}}/>
+          {/* Model Selector */}
+          <select 
+            value={selectedModel} 
+            onChange={(e) => setSelectedModel(e.target.value)}
+            style={{
+              background: 'transparent',
+              border: '1px solid #383B3D',
+              borderRadius: 4,
+              padding: '3px 8px',
+              color: '#C2C9CC',
+              fontSize: '11px',
+              outline: 'none',
+              cursor: 'pointer',
+              fontFamily: 'Inter, sans-serif'
+            }}
+          >
+            <option value="mistral" style={{background: '#191B1C'}}>Mistral AI</option>
+            <option value="gemini" style={{background: '#191B1C'}}>Google Gemini</option>
+            <option value="openai" style={{background: '#191B1C'}}>OpenAI</option>
+            <option value="groq" style={{background: '#191B1C'}}>Groq (LLaMA)</option>
+          </select>
+          <div style={{height:14,width:1,background:'rgba(255,255,255,0.06)'}}/>
+          {/* Contact Us Button */}
+          <button onClick={onOpenContact} style={{
+            background:'none',border:'1px solid #383B3D',borderRadius:5,padding:'4px 8px',
+            cursor:'pointer',color:'#C2C9CC',fontSize:'11px',display:'flex',alignItems:'center',gap:5,transition:'all 0.2s'
+          }}>
+            <Mail size={11}/>
+            Contact Us
+          </button>
           {/* Toggle Pipeline Button */}
           <button onClick={() => setIsRightPanelOpen(!isRightPanelOpen)} style={{
             background:'none',border:'1px solid #383B3D',borderRadius:5,padding:'4px 8px',
@@ -943,7 +1084,7 @@ function ResearchApp({ user, onLogout }) {
                   <div style={{display:'flex',justifyContent:'flex-start',marginBottom:10}}>
                     <div style={{display:'flex',alignItems:'center',gap:6,padding:'5px 10px',borderRadius:99,background:'rgba(255,255,255,0.03)',border:'1px solid rgba(255,255,255,0.05)',fontSize:'11px',color:'#7B8285'}}>
                       <Loader2 size={11} color="#C2C9CC" style={{animation:'spin 1s linear infinite'}}/>
-                      Agents are working...
+                      {isDeepResearch ? 'Agents are working...' : 'Thinking...'}
                     </div>
                   </div>
                 )}
@@ -962,9 +1103,21 @@ function ResearchApp({ user, onLogout }) {
                 readOnly={isRunning}
                 style={{flex:1,background:'transparent',border:'none',outline:'none',color:'#EDEFF0',fontSize:'12px',resize:'none',lineHeight:1.5,fontFamily:'Inter, sans-serif',minHeight:18,maxHeight:120,opacity:isRunning?0.5:1}}
               />
-              <button type="submit" disabled={isRunning||!query.trim()} style={{width:28,height:28,borderRadius:6,flexShrink:0,border:'none',cursor:isRunning||!query.trim()?'default':'pointer',background:isRunning||!query.trim()?'rgba(255,255,255,0.02)':'#EDEFF0',display:'flex',alignItems:'center',justifyContent:'center',transition:'all 0.2s',boxShadow:!isRunning&&query.trim()?'0 0 14px rgba(237, 239, 240, 0.15)':'none'}}>
-                {isRunning ? <Loader2 size={11} color="rgba(255,255,255,0.25)" style={{animation:'spin 1s linear infinite'}}/> : <Send size={11} color={query.trim()?'#191B1C':'rgba(255,255,255,0.15)'}/>}
-              </button>
+              <div style={{display:'flex',alignItems:'center',gap:8,paddingBottom:2}}>
+                <button type="button" onClick={()=>setIsDeepResearch(!isDeepResearch)} aria-pressed={isDeepResearch} title={isDeepResearch ? 'Deep Research enabled (click for normal LLM chat)' : 'Normal LLM chat (click to enable Deep Research)'} style={{display:'flex',alignItems:'center',gap:6,background:isDeepResearch?'rgba(255,255,255,0.12)':'rgba(255,255,255,0.02)',border:isDeepResearch?'1px solid rgba(237,239,240,0.35)':'1px solid #383B3D',cursor:'pointer',color:isDeepResearch?'#EDEFF0':'#7B8285',transition:'all 0.2s',fontSize:'10.5px',fontWeight:isDeepResearch?600:400,padding:'4px 9px',borderRadius:6,height:28,whiteSpace:'nowrap'}}>
+                  <Globe size={13} color={isDeepResearch?'#EDEFF0':'#7B8285'}/>
+                  <span>Deep Research</span>
+                </button>
+                {isRunning ? (
+                  <button type="button" onClick={() => abortControllersRef.current[activeThreadId]?.abort()} style={{width:28,height:28,borderRadius:6,flexShrink:0,border:'none',cursor:'pointer',background:'rgba(255,255,255,0.1)',display:'flex',alignItems:'center',justifyContent:'center',transition:'all 0.2s'}}>
+                    <Square size={10} color="#EDEFF0" fill="#EDEFF0"/>
+                  </button>
+                ) : (
+                  <button type="submit" disabled={!query.trim()} style={{width:28,height:28,borderRadius:6,flexShrink:0,border:'none',cursor:!query.trim()?'default':'pointer',background:!query.trim()?'rgba(255,255,255,0.02)':'#EDEFF0',display:'flex',alignItems:'center',justifyContent:'center',transition:'all 0.2s',boxShadow:query.trim()?'0 0 14px rgba(237, 239, 240, 0.15)':'none'}}>
+                    <Send size={11} color={query.trim()?'#191B1C':'rgba(255,255,255,0.15)'}/>
+                  </button>
+                )}
+              </div>
             </form>
           </div>
         </div>
@@ -1042,9 +1195,15 @@ function ResearchApp({ user, onLogout }) {
 /* ─── Root ────────────────────────────────────────────── */
 export default function App() {
   const [user, setUser] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('agi_user')); } catch { return null; }
+    try { 
+      const u = JSON.parse(localStorage.getItem('agi_user')); 
+      const token = localStorage.getItem('agi_token');
+      if (u && token) return { ...u, token };
+      return null;
+    } catch { return null; }
   });
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
+  const [isContactOpen, setIsContactOpen] = useState(false);
 
   useEffect(() => {
     const handleMouseMove = (e) => {
@@ -1055,7 +1214,11 @@ export default function App() {
   }, []);
 
   const handleAuth   = (u) => setUser(u);
-  const handleLogout = () => { localStorage.removeItem('agi_user'); setUser(null); };
+  const handleLogout = () => { 
+    localStorage.removeItem('agi_user'); 
+    localStorage.removeItem('agi_token');
+    setUser(null); 
+  };
 
   const hasUser = !!user;
   const baseBg = hasUser
@@ -1070,7 +1233,12 @@ export default function App() {
       background: `radial-gradient(circle 350px at ${mousePos.x}px ${mousePos.y}px, rgba(194, 201, 204, 0.07), transparent 80%), ${baseBg}`,
       overflow: 'hidden',
     }}>
-      {!user ? <AuthScreen onAuth={handleAuth} /> : <ResearchApp user={user} onLogout={handleLogout} />}
+      {!user ? (
+        <AuthScreen onAuth={handleAuth} onOpenContact={() => setIsContactOpen(true)} />
+      ) : (
+        <ResearchApp user={user} onLogout={handleLogout} onOpenContact={() => setIsContactOpen(true)} />
+      )}
+      <ContactModal isOpen={isContactOpen} onClose={() => setIsContactOpen(false)} user={user} />
     </div>
   );
 }
