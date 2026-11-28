@@ -112,3 +112,7 @@ tiktoken
 Flask
 flask-cors
 readability-lxml
+PyJWT
+bcrypt
+certifi
+pymongo
